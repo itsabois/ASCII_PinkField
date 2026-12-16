@@ -1,0 +1,760 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASCII Meadow</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #7cc3d2; }
+  canvas#screen { display: block; cursor: pointer; }
+  video { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="screen" aria-label="Interactive ASCII meadow. Click to start the camera."></canvas>
+<video id="cam" playsinline muted></video>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1.1675465747/selfie_segmentation.js" crossorigin="anonymous"></script>
+<script>
+"use strict";
+
+/* ============================ CONFIG ============================ */
+const CFG = {
+  horizon: 0.55,          // where the flower field meets the sky
+  figureScale: 0.86,      // camera frame height relative to screen ( + / - keys )
+  figureShift: 0.0,       // vertical nudge ( arrow keys )
+  stemsPerColumn: 0.95,
+  windStrength: 30,
+  partForce: 80,          // how much a standing body parts the flowers
+  motionForce: 620,       // extra push from walking speed
+  petals: 70
+};
+
+/* ============================ COLOUR ============================ */
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const hash = (x, y) => { const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return n - Math.floor(n); };
+const code = s => s.charCodeAt(0);
+const smooth = t => t * t * (3 - 2 * t);
+const hex = h => parseInt(h.slice(1), 16);
+function mix(a, b, t) {
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  const r = (a >> 16) + ((b >> 16) - (a >> 16)) * t;
+  const g = (a >> 8 & 255) + ((b >> 8 & 255) - (a >> 8 & 255)) * t;
+  const bl = (a & 255) + ((b & 255) - (a & 255)) * t;
+  return r << 16 | g << 8 | bl;
+}
+function ramp(stops, t) {                    // stops: [[position, '#hex'], ...]
+  if (t <= stops[0][0]) return hex(stops[0][1]);
+  for (let i = 1; i < stops.length; i++) {
+    if (t <= stops[i][0]) {
+      const [p0, c0] = stops[i-1], [p1, c1] = stops[i];
+      return mix(hex(c0), hex(c1), (t - p0) / (p1 - p0));
+    }
+  }
+  return hex(stops[stops.length-1][1]);
+}
+function noise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), u = smooth(x - xi), v = smooth(y - yi);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+const fbm = (x, y) => noise(x, y) * .55 + noise(x * 2.1, y * 2.1) * .3 + noise(x * 4.3, y * 4.3) * .15;
+
+/* ======================== GRID RENDERER ========================= */
+// Every cell has a character, an ink colour and a paper tint.
+const screenCv = document.getElementById('screen');
+const ctx = screenCv.getContext('2d', { alpha: false });
+let COLS = 0, ROWS = 0, CW = 0, CH = 0, W = 0, H = 0, VROWS = 0;
+let chars, fg, bg, baseCh, baseFg, baseBg, skyOpen;
+let glyphs = [], frame, pixels, pureMode = false;
+
+function buildGlyphs() {
+  const c = document.createElement('canvas');
+  c.width = CW; c.height = CH;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.font = `bold ${Math.round(CH * 1.08)}px ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace`;
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = '#fff';
+  glyphs = [];
+  for (let n = 0; n < 95; n++) {
+    g.clearRect(0, 0, CW, CH);
+    g.fillText(String.fromCharCode(32 + n), CW / 2, CH / 2);
+    const d = g.getImageData(0, 0, CW, CH).data;
+    const levels = new Uint8Array(CW * CH);
+    for (let i = 0; i < levels.length; i++) levels[i] = Math.round(d[i*4+3] / 255 * 4);
+    glyphs.push(levels);
+  }
+}
+
+const abgr = c => (0xff000000 | (c & 255) << 16 | (c & 0xff00) | c >> 16) >>> 0;
+const shade = new Uint32Array(5);
+function boost(paper, ink) {                 // stronger strokes so every character reads
+  let out = 0;
+  for (let n = 16; n >= 0; n -= 8) {
+    const p = paper >> n & 255;
+    out |= clamp(Math.round(p + ((ink >> n & 255) - p) * 1.6), 0, 255) << n;
+  }
+  return out;
+}
+function flush() {
+  for (let y = 0, i = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++, i++) {
+      let ink = fg[i], paper = bg[i];
+      ink = boost(paper, ink);
+      if (pureMode) { ink = mix(ink, paper, 0.7); paper = 0x0b1420; }
+      for (let l = 0; l < 5; l++) shade[l] = abgr(mix(paper, ink, l / 4));
+      const g = glyphs[chars[i] - 32];
+      let p = y * CH * W + x * CW, k = 0;
+      for (let gy = 0; gy < CH; gy++, p += W) {
+        for (let gx = 0; gx < CW; gx++) pixels[p + gx] = shade[g[k++]];
+      }
+    }
+  }
+  ctx.putImageData(frame, 0, 0);
+}
+
+// cell painter. paper === undefined keeps the tint already there
+function put(x, y, ch, ink, paper) {
+  if (x < 0 || y < 0 || x >= COLS || y >= ROWS) return;
+  const i = y * COLS + x;
+  chars[i] = ch; fg[i] = ink;
+  if (paper !== undefined) bg[i] = paper;
+}
+function text(x, y, s, ink, paper) {
+  for (let i = 0; i < s.length; i++) put(x + i, y, s.charCodeAt(i), ink, paper);
+}
+
+/* ============================= SCENE ============================ */
+const SKY = [[0,'#63b4cc'],[.35,'#83c8d4'],[.65,'#aedbdc'],[.86,'#e4ebdf'],[1,'#fbe6d8']];
+const FIELD = [[0,'#f6c6c9'],[.1,'#ee9fb0'],[.28,'#dd7896'],[.5,'#a95a7c'],[.72,'#63506a'],[1,'#2f3b4a']];
+
+function mountainY(fx) {                     // screen fraction of the distant ridge
+  const peak = (c, w, h) => h * Math.max(0, 1 - Math.abs(fx - c) / w);
+  const h = Math.max(peak(.13, .2, .12), peak(.31, .17, .065), peak(.02, .12, .08), peak(.9, .2, .025), .006);
+  return CFG.horizon - h - (fbm(fx * 23, 3) - .5) * .022;
+}
+
+function base(x, y, ch, ink, paper) {
+  if (x < 0 || y < 0 || x >= COLS || y >= ROWS) return;
+  const i = y * COLS + x;
+  baseCh[i] = ch.charCodeAt(0); baseFg[i] = ink;
+  if (paper !== undefined) baseBg[i] = paper;
+}
+
+function buildBackground() {
+  const hz = Math.round(CFG.horizon * ROWS);
+  for (let x = 0; x < COLS; x++) {
+    const ridge = Math.round(mountainY(x / COLS) * ROWS);
+    for (let y = 0; y < ROWS; y++) {
+      const i = y * COLS + x, h = hash(x, y);
+      skyOpen[i] = y < Math.min(ridge, hz) ? 1 : 0;
+      if (y < hz) {
+        const sky = ramp(SKY, y / hz);
+        if (y < ridge) {
+          base(x, y, h < .05 ? '.' : h < .09 ? "'" : h < .13 ? '-' : ' ', mix(sky, 0xffffff, .35), sky);
+        } else {
+          const haze = (y - ridge) / Math.max(1, hz - ridge);
+          const rock = mix(mix(0x7f9cbc, 0xa9b9d2, fbm(x * .09, y * .16) * 1.6 - .3), 0xe9d9dc, haze * .75);
+          base(x, y, y === ridge ? '^' : h < .25 ? '/' : h < .45 ? '\\' : h < .6 ? ':' : ' ',
+               mix(rock, y === ridge ? 0xffffff : 0x5f7fa6, .45), rock);
+        }
+      } else {
+        // flower field in perspective: specks far away, blossoms up close
+        const d = (y - hz) / (ROWS - hz);
+        const scale = 1 + d * 7;
+        const patch = fbm(x / (scale * 3), y / (scale * 1.1));
+        let paper = ramp(FIELD, d + (patch - .5) * .25);
+        const cellX = Math.floor(x / (1 + d * 2.2)), cellY = Math.floor(y / (1 + d * 1.4));
+        const f = hash(cellX, cellY * 3.7);
+        if (f < .5 - d * .24 + (patch - .5) * .5) {
+          const tint = hash(cellY, cellX);
+          const bloom = tint < .45 ? 0xff7fa6 : tint < .7 ? 0xffb3c8 : tint < .86 ? 0xfff0ee : 0xe8507f;
+          const ink = mix(bloom, paper, d * .25);
+          base(x, y, d < .15 ? (h < .5 ? '.' : ':') : d < .45 ? (h < .5 ? '*' : 'o') : (h < .4 ? '@' : h < .7 ? '%' : '*'),
+               mix(ink, 0xffffff, h * .3), mix(paper, ink, .35 + d * .2));
+        } else {
+          const blade = d < .12 ? mix(paper, 0xffffff, .3) : mix(paper, h < .5 ? 0x7fa878 : 0x3f6a62, .3 + d * .5);
+          base(x, y, d < .12 ? (h < .5 ? '~' : '-') : h < .3 ? '|' : h < .5 ? '/' : h < .68 ? '\\' : h < .84 ? "'" : ',',
+               blade, paper);
+        }
+      }
+    }
+  }
+  drawPath(hz);
+  [[.045,.075],[.07,.055],[.385,.04],[.405,.05],[.425,.035],[.70,.045],[.722,.06],[.965,.05]]
+    .forEach(p => drawPine(p[0], hz + 1, p[1]));
+}
+
+function drawPath(hz) {                      // winding trail that fades into the distance
+  for (let y = hz + 1; y < ROWS; y++) {
+    const d = (y - hz) / (ROWS - hz);
+    const mid = (.64 + Math.sin(d * 7.5) * .09 * (.35 + d) - d * .12) * COLS;
+    const half = (.004 + d * d * .07) * COLS;
+    for (let x = Math.floor(mid - half); x <= mid + half; x++) {
+      const edge = Math.abs(x - mid) / half;
+      if (hash(x, y) < edge * .7) continue;
+      const soil = mix(mix(0xfbe3cf, 0xb58a86, d), bg0(x, y), edge * .55);
+      base(x, y, hash(y, x) < .2 ? '.' : hash(y, x) < .3 ? '=' : ' ', mix(soil, 0x8a6470, .4), soil);
+    }
+  }
+}
+const bg0 = (x, y) => (x < 0 || x >= COLS) ? 0 : baseBg[y * COLS + x];
+
+function drawPine(fx, foot, fh) {
+  const cx = Math.round(fx * COLS), h = Math.max(4, Math.round(fh * ROWS));
+  for (let i = 0; i < h; i++) {
+    const half = i === 0 ? 0 : Math.round((1 - i / h) * h * .42 + (i % 3 === 1 ? .7 : 0));
+    for (let dx = -half; dx <= half; dx++) {
+      const lit = dx > 0;
+      const c = mix(lit ? 0x7fa6a8 : 0x55828f, 0xd9d5da, .22);
+      base(cx + dx, foot - i, i === 0 ? '|' : dx === -half ? '/' : dx === half ? '\\' : '^', mix(c, lit ? 0xffffff : 0x2e5368, .3), c);
+    }
+  }
+}
+
+/* ============================= CLOUDS =========================== */
+// Cumulus painted from overlapping lobes, pre-shaded, then scrolled.
+let cloudLayers = [];
+function buildClouds() {
+  const hz = Math.round(CFG.horizon * ROWS);
+  // [centre x, flat base y, width, height] as screen fractions
+  const banks = [
+    { speed: .35, list: [[.06,.52,.22,.10],[.33,.50,.26,.08],[.55,.53,.20,.07],[.74,.49,.30,.11],[.93,.52,.2,.09]] },
+    { speed: .9,  list: [[.09,.36,.26,.24],[.27,.43,.17,.14],[.90,.33,.24,.23],[.73,.41,.15,.07],[.52,.20,.07,.018],[.62,.33,.11,.022]] }
+  ];
+  cloudLayers = banks.map(bank => {
+    const layer = { speed: bank.speed, offset: 0, ch: new Uint8Array(COLS * ROWS), fg: new Int32Array(COLS * ROWS), bg: new Int32Array(COLS * ROWS) };
+    const field = new Float32Array(COLS * ROWS), lit = new Float32Array(COLS * ROWS);
+    bank.list.forEach(([cx, by, wf, hf], n) => {
+      const w = wf * COLS, h = hf * ROWS;
+      const lobes = hf < .03 ? 6 : 11;
+      for (let l = 0; l < lobes; l++) {
+        const t = l / (lobes - 1) - .5;
+        const rx = w * (.09 + hash(n, l) * .09);
+        const ry = Math.max(1, h * (.3 + hash(l, n) * .25) * (1.25 - Math.abs(t) * 1.3));
+        const lx = cx * COLS + t * w * .85, ly = by * ROWS - ry * .75 - (1 - Math.abs(t) * 2) * h * .3 * hash(l + 9, n);
+        for (let y = Math.max(0, Math.floor(ly - ry * 1.4)); y <= Math.min(hz, Math.round(by * ROWS)); y++) {
+          for (let x = Math.floor(lx - rx * 1.4); x <= lx + rx * 1.4; x++) {
+            const wx = ((x % COLS) + COLS) % COLS, i = y * COLS + wx;
+            const dx = (x - lx) / rx, dy = (y - ly) / ry;
+            const v = 1 - Math.sqrt(dx * dx + dy * dy) + (fbm(x * .16, y * .3) - .5) * .85;
+            if (v > field[i]) {
+              field[i] = v;
+              const height = (by * ROWS - y) / h;                 // 0 base, 1 top
+              lit[i] = clamp(height * .75 + .2 - dy * .35 + dx * .18, 0, 1);
+            }
+          }
+        }
+      }
+    });
+    for (let y = 0; y < hz; y++) {
+      const sky = ramp(SKY, y / hz);
+      for (let x = 0; x < COLS; x++) {
+        const i = y * COLS + x, v = field[i];
+        if (v <= .02) continue;
+        const l = clamp(lit[i] + (fbm(x * .22 + 40, y * .4) - .5) * .5, 0, 1);
+        const body = ramp([[0,'#a9c4dc'],[.3,'#c9d6e6'],[.55,'#f1e0e0'],[.75,'#fdf0e0'],[1,'#fffcf3']], l);
+        const soft = clamp(v * 3.5, 0, 1) * (bank.speed < .5 ? .75 : 1);
+        const paper = mix(sky, body, soft), h = hash(x, y);
+        layer.bg[i] = paper;
+        layer.fg[i] = mix(paper, l > .55 ? 0xffffff : 0x86a9cc, v < .18 ? .8 : .38);
+        layer.ch[i] = code(v < .18 ? (h < .35 ? '~' : h < .55 ? '.' : h < .78 ? '(' : ')') : h < .14 ? '~' : h < .24 ? '.' : h < .29 ? 'o' : h < .33 ? '@' : ' ');
+      }
+    }
+    return layer;
+  });
+}
+
+function drawClouds(dt) {
+  for (const c of cloudLayers) {
+    c.offset = (c.offset + c.speed * dt) % COLS;
+    const shift = Math.floor(c.offset);
+    for (let y = 0; y < ROWS; y++) {
+      for (let x = 0; x < COLS; x++) {
+        const i = y * COLS + x, j = y * COLS + (x - shift + COLS) % COLS;
+        if (c.ch[j] && skyOpen[i]) { chars[i] = c.ch[j]; fg[i] = c.fg[j]; bg[i] = c.bg[j]; }
+      }
+    }
+  }
+}
+
+function shimmerField(time) {                // light gusts rolling over the far field
+  const hz = Math.round(CFG.horizon * ROWS);
+  for (let y = hz; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      const v = Math.sin(x * .07 - time * 1.6 + y * .23) + Math.sin(x * .023 - time * .7 - y * .11);
+      if (v > 1.35) {
+        const i = y * COLS + x, k = (v - 1.35) * .35;
+        fg[i] = mix(fg[i], 0xfff0ea, k); bg[i] = mix(bg[i], 0xffd4d8, k * .5);
+      }
+    }
+  }
+}
+
+/* ========================== THE PERSON ========================== */
+const video = document.getElementById('cam');
+const maskCv = document.createElement('canvas'), rgbCv = document.createElement('canvas');
+const maskCtx = maskCv.getContext('2d', { willReadFrequently: true });
+const rgbCtx = rgbCv.getContext('2d', { willReadFrequently: true });
+let alpha, lum, rgb;                  // per-cell person probability, brightness, colour
+const body = { present: false, cx: 0, vx: 0, half: 0, lo: 40, hi: 200, t: 0 };
+
+function frameRect(aspect) {
+  const h = H * CFG.figureScale, w = h * aspect;
+  return { x: (W - w) / 2 / CW, y: (H - h + CFG.figureShift * H) / CH, w: w / CW, h: h / CH };
+}
+
+function drawMirrored(c, img, r) {
+  c.save();
+  c.clearRect(0, 0, COLS, ROWS);
+  c.translate(r.x + r.w, r.y);
+  c.scale(-1, 1);
+  c.drawImage(img, 0, 0, r.w, r.h);
+  c.restore();
+}
+
+function ingest(mask, image, aspect) {
+  const r = frameRect(aspect);
+  drawMirrored(maskCtx, mask, r);
+  drawMirrored(rgbCtx, image, r);
+  const m = maskCtx.getImageData(0, 0, COLS, ROWS).data;
+  const p = rgbCtx.getImageData(0, 0, COLS, ROWS).data;
+  let sum = 0, sx = 0, lo = 255, hi = 0, minX = COLS, maxX = 0;
+  const lowRow = Math.floor(ROWS * 0.6);
+  for (let y = 0, i = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++, i++) {
+      const a = Math.min(m[i*4], m[i*4+3]) / 255;   // works for red- or alpha-coded masks
+      alpha[i] = alpha[i] * 0.3 + a * 0.7;
+      rgb[i] = p[i*4] << 16 | p[i*4+1] << 8 | p[i*4+2];
+      lum[i] = p[i*4] * .299 + p[i*4+1] * .587 + p[i*4+2] * .114;
+      if (alpha[i] > 0.5) {
+        sum++; sx += x;
+        if (lum[i] < lo) lo = lum[i];
+        if (lum[i] > hi) hi = lum[i];
+        if (y >= lowRow) { if (x < minX) minX = x; if (x > maxX) maxX = x; }
+      }
+    }
+  }
+  const now = performance.now();
+  if (sum < COLS * ROWS * 0.008) { body.present = false; body.vx = 0; return; }
+  const cx = sx / sum;
+  if (body.present) {
+    const dt = clamp((now - body.t) / 1000, 1/90, 0.25);
+    const v = clamp((cx - body.cx) / dt / COLS, -1.5, 1.5);   // screen widths per second
+    body.vx += (v - body.vx) * 0.4;
+    body.lo += (lo - body.lo) * 0.1;
+    body.hi += (hi - body.hi) * 0.1;
+  }
+  body.present = true;
+  body.cx = cx;
+  body.t = now;
+  body.half = maxX >= minX ? (maxX - minX) / 2 : COLS * 0.08;
+}
+
+// Light of the scene: warm sun from the upper right, blue sky fill, pink bounce from the field.
+const TONE = [[0,'#35365c'],[.22,'#545080'],[.42,'#8a6f96'],[.6,'#c493a0'],[.78,'#f0c3b4'],[.9,'#ffe6d2'],[1,'#fffaf0']];
+const head = { ok: false, x: 0, top: 0, w: 0 };
+let showHat = true;
+
+function drawPerson() {
+  if (!body.present) { head.ok = false; return; }
+  const range = Math.max(60, body.hi - body.lo);
+  const a = (x, y) => alpha[clamp(y, 0, ROWS-1) * COLS + clamp(x, 0, COLS-1)];
+  const L = (x, y) => lum[clamp(y, 0, ROWS-1) * COLS + clamp(x, 0, COLS-1)];
+  const hz = CFG.horizon * ROWS;
+  for (let y = 0, i = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++, i++) {
+      const cover = clamp((alpha[i] - .3) / .4, 0, 1);
+      if (cover === 0) continue;
+      let t = clamp((lum[i] - body.lo) / range, 0, 1);
+      t = smooth(t) * .6 + t * .4;
+      // painted banding with a little grain, so it matches the brushwork around it
+      const band = clamp(Math.round(t * 7 + (hash(x, y) - .5) * .9) / 7, 0, 1);
+      let c = ramp(TONE, .08 + band * .9);
+      // keep a share of the real colours (skin, hair, clothes)
+      const own = rgb[i], ol = Math.max(30, lum[i]), target = (c >> 16) * .3 + (c >> 8 & 255) * .59 + (c & 255) * .11;
+      const k = target / ol;
+      const tinted = Math.min(255, (own >> 16) * k) << 16 | Math.min(255, (own >> 8 & 255) * k) << 8 | Math.min(255, (own & 255) * k);
+      c = mix(c, tinted, .42);
+      // bounce light from the flowers on the lower body
+      c = mix(c, 0xf2809f, clamp((y - hz) / (ROWS - hz), 0, 1) * .42);
+      // rim light: thick warm band on the sun side, thin cool band on the other
+      const sun = 1 - Math.min(a(x+2, y-1), a(x+4, y-2));
+      const sky = 1 - a(x-2, y);
+      if (sun > .25) c = mix(c, 0xfff1d6, sun * .85);
+      else if (sky > .4) c = mix(c, 0x9fd4e6, sky * .6);
+      const gx = L(x+1, y) - L(x-1, y), gy = L(x, y+1) - L(x, y-1);
+      const detail = Math.hypot(gx, gy) / range;
+      let ch, ink;
+      if (detail > .32) {                    // contour strokes follow the features
+        const ang = (Math.atan2(gy * CW / CH, gx) + Math.PI) % Math.PI;
+        ch = ang < .39 || ang > 2.75 ? '|' : ang < 1.18 ? '/' : ang < 1.96 ? '-' : '\\';
+        ink = mix(c, 0x2a2748, .55);
+      } else {
+        ch = ".:-=+*%#"[Math.min(7, Math.floor((1 - t) * 6 + hash(y, x) * 2))];
+        ink = t > .55 ? mix(c, 0x8a5f86, .42) : mix(c, 0xffe4da, .34);
+      }
+      put(x, y, code(cover < .99 && sun > .25 ? ':' : ch), mix(bg[i], ink, cover), mix(bg[i], c, cover));
+    }
+  }
+  findHead();
+  if (showHat && head.ok) drawHat();
+}
+
+function findHead() {
+  let top = -1;
+  for (let y = 0; y < ROWS && top < 0; y++) {
+    let n = 0;
+    for (let x = 0; x < COLS; x++) if (alpha[y * COLS + x] > .5) n++;
+    if (n >= 3) top = y;
+  }
+  if (top < 0) { head.ok = false; return; }
+  const row = Math.min(ROWS - 1, top + Math.round(ROWS * .09));
+  const cx = Math.round(body.cx);
+  let sx = 0, n = 0;
+  for (let y = top; y <= top + 3 && y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) if (alpha[y * COLS + x] > .5) { sx += x; n++; }
+  }
+  const mid = Math.round(sx / n);
+  let l = mid, r = mid;
+  while (l > 0 && alpha[row * COLS + l - 1] > .5) l--;
+  while (r < COLS - 1 && alpha[row * COLS + r + 1] > .5) r++;
+  const w = clamp(r - l, 8, COLS * .2), k = head.ok ? .3 : 1;
+  head.x += (mid - head.x) * k;
+  head.top += (top - head.top) * k;
+  head.w += (w - head.w) * k;
+  head.ok = true;
+}
+
+function drawHat() {
+  const w = head.w, unit = w * CW / CH;              // head width measured in rows
+  const cx = head.x, by = head.top + unit * .22;
+  const brimX = w * 1.05, brimY = unit * .2, crownX = w * .52, crownY = unit * .46;
+  for (let y = Math.floor(by - crownY); y <= by + brimY; y++) {
+    for (let x = Math.floor(cx - brimX); x <= cx + brimX; x++) {
+      const dx = x - cx, dy = y - by;
+      const crown = dy <= 0 && (dx / crownX) ** 2 + (dy / crownY) ** 2 <= 1;
+      const brim = (dx / brimX) ** 2 + (dy / brimY) ** 2 <= 1;
+      if (!crown && !brim) continue;
+      const light = clamp(.55 + dx / brimX * .45 - dy / (crownY + brimY) * .5, 0, 1);
+      let c = ramp([[0,'#5c4a6c'],[.45,'#9d7f8d'],[.75,'#d6b4a4'],[1,'#fbe6c8']], light), ch;
+      if (crown && dy > -crownY * .34) { c = mix(0x8e2f55, 0xe2667f, light); ch = '='; }
+      else if (crown) ch = (x + y) % 2 ? '#' : '=';
+      else { const ring = Math.floor(Math.hypot(dx / brimX, dy / brimY) * 5); ch = ring % 2 ? '-' : '='; if (dy > brimY * .45) c = mix(c, 0x3c3158, .45); }
+      put(x, y, code(ch), mix(c, ch === '=' && crown ? 0xffc0c8 : 0x4a3a5c, .35), c);
+    }
+  }
+}
+
+/* ============================ MEADOW ============================ */
+let blades = [], petals = [];
+
+function makeBlade(x, foot, len, flower, depth) {
+  return { x, base: foot, len, flower, depth, off: 0, vel: 0,
+           k: rnd(45, 85), c: rnd(3.6, 5.8), phase: rnd(0, 6.28) };
+}
+const PETAL_TONES = [
+  { hi: 0xffc4d4, mid: 0xf8749c, lo: 0xb93d74 },     // rose
+  { hi: 0xffe4ea, mid: 0xffa9c1, lo: 0xd5678f },     // blush
+  { hi: 0xfffdf8, mid: 0xf6dbe4, lo: 0xb79ac0 },     // white
+  { hi: 0xff9db8, mid: 0xe84a7e, lo: 0x93245e }      // deep pink
+];
+const bloom = (r, tone) => ({ r, tone: PETAL_TONES[tone ?? Math.floor(Math.pow(Math.random(), 1.4) * 4)], turn: rnd(0, 6.28) });
+
+function buildMeadow() {
+  blades = [];
+  const unit = ROWS / 100;
+  const count = Math.round(COLS * CFG.stemsPerColumn);
+  for (let i = 0; i < count; i++) {
+    const depth = i / count;                                   // 0 far, 1 near
+    const x = rnd(-2, COLS + 2);
+    const side = Math.abs(x / COLS - .5) * 2;                  // taller toward the edges
+    const foot = Math.round(ROWS * (.84 + depth * .24));
+    const len = Math.round(unit * rnd(9, 22) * (.75 + depth * .4) * (.8 + side * .5));
+    const roll = Math.random();
+    const flower = roll < .2 ? bloom(unit * rnd(1.1, 2.6) * (.6 + depth * .7)) : null;
+    blades.push(makeBlade(x, foot, Math.max(4, len), flower, depth));
+  }
+  // large soft blooms and tall buds framing the view: [x, head y, radius, tone]
+  [[.035,.44,2.6,3],[.14,.55,2.1,0],[.06,.63,3,3],[.10,.73,2.2,1],[.015,.53,1.6,1],
+   [.175,.84,6.5,0],[.325,.97,11,1],[.20,.68,3.2,2],[.07,.99,6,0],
+   [.93,.77,9.5,3],[.86,.90,4.5,0],[.80,.93,3.6,1],[.68,1.0,6.5,3],[.73,.83,2.8,2],[.985,.95,6,1],[.62,.93,2.6,2]]
+    .forEach(([fx, fy, r, tone]) => {
+      const foot = Math.round(ROWS * Math.min(1.08, fy + .28));
+      blades.push(makeBlade(fx * COLS, foot, Math.round(foot - fy * ROWS), bloom(r * unit, tone), .8 + r / 60));
+    });
+  blades.sort((a, b) => a.depth - b.depth);
+  petals = Array.from({ length: CFG.petals }, () => newPetal(true));
+}
+
+function updateBlades(dt, time) {
+  const reach = COLS * 0.11;
+  for (const b of blades) {
+    // ambient wind: gusts travelling left to right
+    const wave = Math.sin(time * 1.7 - b.x * 0.09 + b.phase * 0.25);
+    const gust = Math.max(0, Math.sin(time * 0.55 - b.x * 0.025));
+    let force = CFG.windStrength * (0.35 + wave * 0.6 + gust * 1.2);
+
+    if (body.present) {
+      const dx = b.x - body.cx;
+      const near = clamp(1 - (Math.abs(dx) - body.half) / reach, 0, 1);
+      if (near > 0) {
+        const side = dx < 0 ? -1 : 1;
+        const leading = side * body.vx > 0 ? 1.3 : 0.7;
+        const speed = Math.max(0, Math.abs(body.vx) - 0.02);
+        force += side * near * (CFG.partForce + speed * CFG.motionForce * leading) * (b.len / 6 + .5);
+      }
+    }
+    for (let s = 0; s < 2; s++) {                       // damped spring, two substeps
+      b.vel += (force - b.k * b.off - b.c * b.vel) * dt / 2;
+      b.off += b.vel * dt / 2;
+    }
+    const max = b.len * 0.9;
+    if (Math.abs(b.off) > max) { b.off = Math.sign(b.off) * max; b.vel *= 0.3; }
+  }
+}
+
+function drawMeadow() {
+  for (const b of blades) {
+    const d = clamp(b.depth, 0, 1);
+    const dark = mix(0x52655f, 0x1f3040, d), light = mix(0xa9b48a, 0x5f8a6c, d);
+    let px = Math.round(b.x), tipX = px, tipY = b.base;
+    for (let i = 0; i <= b.len; i++) {
+      const t = i / b.len;
+      const x = Math.round(b.x + b.off * t * t);
+      const y = b.base - i;
+      const slope = 2 * b.off * t / b.len;              // local lean picks the glyph
+      const ch = slope > .3 || x > px ? '/' : slope < -.3 || x < px ? '\\' : '|';
+      const c = mix(dark, light, t + (hash(b.phase * 10, i) - .5) * .4);
+      put(x, y, code(ch), t > .85 ? mix(c, 0xffd9c4, .5) : c);
+      if (!b.flower && d > .5 && t < .45) put(x + 1, y, code(ch), dark, dark);   // broad near leaves
+      px = x; tipX = x; tipY = y;
+    }
+    if (b.flower) drawFlower(tipX, tipY, b.flower, b.off / b.len);
+  }
+}
+
+// A cupped blossom: five shaded petals, lit from the upper right.
+function drawFlower(cx, cy, f, lean) {
+  const ry = Math.max(1, f.r), rx = ry * CH / CW * 1.08, t = f.tone;
+  if (ry < 1.6) {
+    put(cx - 1, cy, code('('), t.mid, mix(t.mid, t.lo, .3));
+    put(cx, cy, code('@'), 0xffe9a8, t.mid);
+    put(cx + 1, cy, code(')'), t.hi, t.mid);
+    put(cx, cy - 1, code('*'), t.hi, t.mid);
+    return;
+  }
+  for (let y = -Math.ceil(ry); y <= ry; y++) {
+    for (let x = -Math.ceil(rx); x <= rx; x++) {
+      const nx = x / rx, ny = y / (ry * .9);
+      const r = Math.hypot(nx, ny), ang = Math.atan2(ny, nx) + f.turn + lean;
+      const edge = .84 + .16 * Math.abs(Math.cos(ang * 2.5));
+      if (r > edge) continue;
+      const fold = Math.abs(Math.sin(ang * 2.5));
+      const light = clamp(.55 + nx * .3 - ny * .45 + (r - .5) * .35 - (fold > .93 ? .25 : 0), 0, 1);
+      let c = light < .5 ? mix(t.lo, t.mid, light * 2) : mix(t.mid, t.hi, light * 2 - 1);
+      let ch = ' ', ink = mix(c, t.hi, .5);
+      const h = hash(x + f.turn * 9, y);
+      if (r < .22) { c = mix(0xf29a63, t.lo, r * 2); ch = h < .5 ? '@' : '*'; ink = 0xffe9a0; }
+      else if (r > edge - .14) { ch = Math.abs(nx) > Math.abs(ny) ? (nx < 0 ? '(' : ')') : ny < 0 ? '~' : 'u'; ink = mix(c, 0xffffff, .55); }
+      else if (fold > .93) { ch = Math.abs(nx) > Math.abs(ny) ? '-' : '|'; ink = mix(c, t.lo, .6); }
+      else if (h < .22) ch = h < .1 ? ':' : '%';
+      put(cx + x, cy + y, code(ch), ink, c);
+    }
+  }
+}
+
+/* ============================ PETALS ============================ */
+function newPetal(anywhere) {
+  return { x: anywhere ? rnd(0, COLS) : rnd(-COLS * .2, COLS * .5),
+           y: anywhere ? rnd(ROWS * .1, ROWS) : rnd(ROWS * .15, ROWS * .8),
+           vx: rnd(5, 14), vy: rnd(.3, 2.4), phase: rnd(0, 6.28), big: Math.random() < .2,
+           color: [0xff6f9c, 0xff9fbb, 0xffd7e0, 0xe84a7e][Math.floor(rnd(0, 4))] };
+}
+function drawPetals(dt, time) {
+  for (let i = 0; i < petals.length; i++) {
+    const p = petals[i];
+    let push = 0;
+    if (body.present && Math.abs(p.x - body.cx) < body.half + 6) push = body.vx * COLS * .5;
+    p.x += (p.vx + push) * dt;
+    p.y += (p.vy + Math.sin(time * 2 + p.phase) * 2.5) * dt;
+    if (p.x > COLS + 2 || p.x < -COLS * .3 || p.y > ROWS) petals[i] = newPetal(false);
+    const flip = Math.floor(time * 4 + p.phase) % 4;
+    const x = Math.round(p.x), y = Math.round(p.y);
+    put(x, y, code("*'~,"[flip]), p.color);
+    if (p.big) put(x + 1, y, code(flip % 2 ? ')' : '>'), p.color, p.color);
+  }
+}
+
+/* ========================= CAMERA + AI ========================== */
+let status = 'idle', message = '', demo = false, showHud = true, segmenter = null;
+
+async function startCamera() {
+  if (status === 'loading' || status === 'live') return;
+  status = 'loading'; message = 'loading camera and model ...'; demo = false;
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('camera needs https or localhost');
+    if (typeof SelfieSegmentation === 'undefined') throw new Error('MediaPipe did not load, check the connection');
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    segmenter = new SelfieSegmentation({ locateFile: f =>
+      `https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1.1675465747/${f}` });
+    segmenter.setOptions({ modelSelection: 1 });
+    segmenter.onResults(r => {
+      if (demo) return;
+      ingest(r.segmentationMask, r.image, video.videoWidth / video.videoHeight);
+      status = 'live';
+    });
+    await segmenter.initialize();
+    pump();
+  } catch (err) {
+    fail(err);
+  }
+}
+
+function fail(err) {
+  console.error(err);
+  video.srcObject?.getTracks().forEach(t => t.stop());
+  video.srcObject = null;
+  status = 'error';
+  message = err.name === 'NotAllowedError' ? 'camera permission was denied' : String(err.message || err);
+  body.present = false;
+}
+
+let lastVideoTime = -1;
+async function pump() {
+  if (!video.srcObject) return;
+  try {
+    if (!demo && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      await segmenter.send({ image: video });
+    }
+  } catch (err) { fail(err); return; }
+  requestAnimationFrame(pump);
+}
+
+// Demo walker: a stand-in figure for trying the physics without a camera (D key)
+const demoMask = document.createElement('canvas'), demoImg = document.createElement('canvas');
+demoMask.width = demoImg.width = 640; demoMask.height = demoImg.height = 480;
+function runDemo(time) {
+  const m = demoMask.getContext('2d'), g = demoImg.getContext('2d');
+  const x = 320 + Math.sin(time * 0.6) * 150;
+  m.clearRect(0, 0, 640, 480);
+  g.fillStyle = '#888'; g.fillRect(0, 0, 640, 480);
+  const part = (color, draw) => [m, g].forEach(c => { c.fillStyle = c === m ? '#fff' : color; c.beginPath(); draw(c); c.fill(); });
+  part('#c98f78', c => {                       // arms
+    c.moveTo(x - 62, 250); c.quadraticCurveTo(x - 98, 330, x - 92, 440); c.lineTo(x - 72, 440); c.quadraticCurveTo(x - 72, 340, x - 40, 275);
+    c.moveTo(x + 62, 250); c.quadraticCurveTo(x + 98, 330, x + 92, 440); c.lineTo(x + 72, 440); c.quadraticCurveTo(x + 72, 340, x + 40, 275); });
+  const dress = g.createLinearGradient(x - 90, 0, x + 90, 0);
+  dress.addColorStop(0, '#8d93a8'); dress.addColorStop(.55, '#cfd6e2'); dress.addColorStop(1, '#f4f6fa');
+  part(dress, c => {
+    c.moveTo(x - 26, 196); c.quadraticCurveTo(x - 84, 210, x - 70, 262); c.lineTo(x - 42, 272);
+    c.lineTo(x - 36, 335); c.quadraticCurveTo(x - 70, 410, x - 86, 480); c.lineTo(x + 86, 480);
+    c.quadraticCurveTo(x + 70, 410, x + 36, 335); c.lineTo(x + 42, 272); c.lineTo(x + 70, 262);
+    c.quadraticCurveTo(x + 84, 210, x + 26, 196); });
+  g.strokeStyle = '#6c7088'; g.lineWidth = 5; g.beginPath();
+  for (const k of [-44, -12, 24, 52]) { g.moveTo(x + k * .3, 342); g.quadraticCurveTo(x + k * .8, 410, x + k, 480); }
+  g.moveTo(x - 36, 335); g.lineTo(x + 36, 335); g.stroke();
+  part('#3a2a30', c => {                       // long hair
+    c.moveTo(x - 40, 135); c.bezierCurveTo(x - 46, 66, x + 46, 66, x + 40, 135);
+    c.bezierCurveTo(x + 30, 180, x + 24, 180, x + 34, 208); c.bezierCurveTo(x + 46, 232, x + 30, 248, x + 44, 268);
+    c.quadraticCurveTo(x + 18, 262, x + 12, 284); c.quadraticCurveTo(x - 2, 256, x - 26, 278);
+    c.quadraticCurveTo(x - 26, 254, x - 56, 262); c.bezierCurveTo(x - 30, 232, x - 50, 212, x - 32, 194);
+    c.bezierCurveTo(x - 22, 176, x - 36, 170, x - 40, 135); });
+  g.strokeStyle = '#7a5660'; g.lineWidth = 4; g.beginPath();
+  for (const k of [-22, -4, 16]) { g.moveTo(x + k * .6, 165); g.bezierCurveTo(x + k + 16, 195, x + k - 18, 225, x + k, 262); }
+  g.stroke();
+  ingest(demoMask, demoImg, 4 / 3);
+}
+
+/* ============================== HUD ============================= */
+function panel(lines) {
+  const w = Math.min(COLS - 2, Math.max(...lines.map(l => l.length)) + 4);
+  const x = Math.floor((COLS - w) / 2), y = Math.floor(ROWS * 0.3);
+  const bar = '+' + '-'.repeat(w - 2) + '+';
+  text(x, y, bar, 0xd9668a, 0xfff6ee);
+  lines.forEach((l, i) => {
+    const s = l.slice(0, w - 4);
+    const pad = Math.floor((w - 2 - s.length) / 2);
+    text(x, y + 1 + i, '|' + ' '.repeat(w - 2) + '|', 0xd9668a, 0xfff6ee);
+    text(x + 1 + pad, y + 1 + i, s, 0x45395c, 0xfff6ee);
+  });
+  text(x, y + lines.length + 1, bar, 0xd9668a, 0xfff6ee);
+}
+function drawHud() {
+  if (!demo) {
+    if (status === 'idle') panel(['', 'A S C I I   M E A D O W', '', '[ click to start camera ]', 'or press D for a demo figure', '']);
+    if (status === 'loading') panel(['', message, '']);
+    if (status === 'error') panel(['', message, 'click to retry, or press D for demo', '']);
+  }
+  if (showHud) text(1, VROWS - 1, ' +/- size  arrows move  T hat  B pure-text  D demo  F full  H hide '.slice(0, COLS - 2), 0xffffff, 0x2f3b4a);
+}
+
+/* ============================= LOOP ============================= */
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const cssCell = clamp(Math.min(vh / 106, vw / 150), 6, 12);
+  CH = Math.max(7, Math.round(cssCell * dpr));
+  CW = Math.max(4, Math.round(CH * 0.6));
+  COLS = Math.ceil(vw * dpr / CW); ROWS = Math.ceil(vh * dpr / CH); VROWS = Math.floor(vh * dpr / CH);
+  W = screenCv.width = COLS * CW; H = screenCv.height = ROWS * CH;
+  screenCv.style.width = W / dpr + 'px'; screenCv.style.height = H / dpr + 'px';
+  frame = ctx.createImageData(W, H); pixels = new Uint32Array(frame.data.buffer);
+  const n = COLS * ROWS;
+  chars = new Uint8Array(n); baseCh = new Uint8Array(n); skyOpen = new Uint8Array(n);
+  fg = new Int32Array(n); bg = new Int32Array(n); baseFg = new Int32Array(n); baseBg = new Int32Array(n);
+  alpha = new Float32Array(n); lum = new Float32Array(n); rgb = new Int32Array(n);
+  maskCv.width = rgbCv.width = COLS; maskCv.height = rgbCv.height = ROWS;
+  body.present = false; body.vx = 0; head.ok = false;
+  lastVideoTime = -1;
+  buildGlyphs(); buildBackground(); buildClouds(); buildMeadow();
+}
+
+let last = performance.now();
+function loop(now) {
+  const dt = clamp((now - last) / 1000, 0, 1 / 30);
+  last = now;
+  const time = now / 1000;
+  if (demo) runDemo(time);
+  else if (now - body.t > 600) body.present = false;
+  body.vx *= Math.exp(-3 * dt);          // momentum fades if frames stall
+
+  chars.set(baseCh); fg.set(baseFg); bg.set(baseBg);   // 1. sky, mountains, field, path
+  drawClouds(dt);
+  shimmerField(time);
+  drawPerson();                          // 2. silhouette
+  updateBlades(dt, time);
+  drawMeadow();                          // 3. meadow in front
+  drawPetals(dt, time);                  // 4. drifting petals
+  drawHud();
+  flush();
+  requestAnimationFrame(loop);
+}
+
+screenCv.addEventListener('click', startCamera);
+window.addEventListener('resize', resize);
+window.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === 'h') showHud = !showHud;
+  else if (k === 't') showHat = !showHat;
+  else if (k === 'b') pureMode = !pureMode;
+  else if (k === 'd') { demo = !demo; body.present = false; alpha.fill(0); lastVideoTime = -1; }
+  else if (k === 'f') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.();
+  else if (k === '+' || k === '=') CFG.figureScale = Math.min(1.4, CFG.figureScale + 0.05);
+  else if (k === '-') CFG.figureScale = Math.max(0.4, CFG.figureScale - 0.05);
+  else if (k === 'arrowup') CFG.figureShift -= 0.03;
+  else if (k === 'arrowdown') CFG.figureShift += 0.03;
+  else if (k === 'enter' || k === ' ') startCamera();
+  else return;
+  e.preventDefault();
+});
+
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
